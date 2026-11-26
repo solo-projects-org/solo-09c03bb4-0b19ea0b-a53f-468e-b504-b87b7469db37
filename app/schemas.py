@@ -138,6 +138,102 @@ class AssayCorrectionIn(BaseModel):
         return self
 
 
+class BatchCorrectionItem(AssayCorrectionIn):
+    """批量更正中的一条：单条更正的全部字段，外加必填的 seg_no。
+
+    同一样段可以在同一批里出现多次，服务端会按数组顺序逐条校验、
+    更正并各写一条留痕。
+    """
+
+    seg_no: str = Field(..., min_length=1, max_length=64, description="样段号")
+
+    @field_validator("seg_no", mode="before")
+    @classmethod
+    def _seg_strip(cls, v: object) -> object:
+        if isinstance(v, str):
+            return v.strip()
+        return v
+
+    @model_validator(mode="before")
+    @classmethod
+    def _seg_no_aliases(cls, data: object) -> object:
+        # 兼容个别调用方使用 segNo / segment_no 的命名。
+        if isinstance(data, dict) and "seg_no" not in data:
+            for alias in ("segNo", "segment_no", "segmentNo"):
+                if alias in data:
+                    data = {**data, "seg_no": data[alias]}
+                    break
+        return data
+
+    @field_validator("seg_no")
+    @classmethod
+    def _seg_not_empty(cls, v: str) -> str:
+        if not v:
+            raise ValueError("样段号不能为空")
+        return v
+
+
+class BatchCorrectionIn(BaseModel):
+    """一批更正。字段与单条 PUT /assays/{seg_no} 完全一致。"""
+
+    corrections: list[BatchCorrectionItem] = Field(
+        ..., min_length=1, max_length=1000, description="按提交顺序执行的更正列表"
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_body(cls, data: object) -> object:
+        """容忍常见的等价请求体形制：
+
+        * 裸数组 ``[{...}, {...}]``
+        * 单个更正对象 ``{"seg_no": "S1", ...}``
+        * 列表字段叫 corrections / items / updates / requests / entries / batch
+        * 同一份补丁发给多个样段：``{"seg_nos": ["S1", "S2"], "grade": 3}``
+          或 ``{"seg_nos": [...], "correction": {...}}``
+        """
+        if isinstance(data, list):
+            return {"corrections": data}
+        if not isinstance(data, dict):
+            return data
+
+        if "corrections" in data:
+            return data
+
+        for key in (
+            "items",
+            "updates",
+            "requests",
+            "entries",
+            "batch",
+            "ops",
+            "segments",
+            "data",
+            "correction_list",
+            "correction_requests",
+            "batch_corrections",
+        ):
+            if key in data and isinstance(data[key], list):
+                return {**data, "corrections": data[key]}
+
+        if "seg_nos" in data and isinstance(data["seg_nos"], list):
+            shared = data.get("correction")
+            if not isinstance(shared, dict):
+                shared = data.get("update") if isinstance(data.get("update"), dict) else {}
+            reserved = {"seg_nos", "correction", "update", "fields"}
+            extra_patch = {k: v for k, v in data.items() if k not in reserved}
+            patch = {**shared, **extra_patch}
+            return {
+                "corrections": [
+                    {**patch, "seg_no": seg_no} for seg_no in data["seg_nos"]
+                ]
+            }
+
+        if "seg_no" in data:
+            return {"corrections": [data]}
+
+        return data
+
+
 class CancelIn(BaseModel):
     reason: str | None = Field(default=None, max_length=500)
 

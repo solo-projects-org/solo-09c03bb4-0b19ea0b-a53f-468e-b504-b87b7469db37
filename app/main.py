@@ -20,6 +20,7 @@ from .schemas import (
     ArchiveIn,
     AssayCorrectionIn,
     AssayIn,
+    BatchCorrectionIn,
     CancelIn,
     ConfirmIn,
 )
@@ -62,7 +63,9 @@ def root() -> dict[str, Any]:
             "新增化验": "POST /assays",
             "化验列表": "GET /assays",
             "化验详情": "GET /assays/{seg_no}",
+            "化验留痕": "GET /assays/{seg_no}/revisions",
             "更正化验": "PUT/PATCH /assays/{seg_no}（或 POST .../correct）",
+            "批量更正": "POST /assays/corrections/batch（等价 /assays/batch-correct、/assays/batch）",
             "撤销化验": "POST /assays/{seg_no}/cancel（另有 DELETE 别名）",
             "待处理米段": "GET /supply/pending（或 GET /supply）",
             "全部米段最新内容": "GET /supply/meters",
@@ -101,6 +104,53 @@ def add_assay(payload: AssayIn, db: sqlite3.Connection = DB) -> dict[str, Any]:
     return service.add_assay(db, payload)
 
 
+# --------------------------------------------------------------------------- #
+# 化验：批量更正
+# 注意：/assays/batch 这类单段路径必须在 /assays/{seg_no} 的 PUT/PATCH 路由
+# 之前注册，否则 "batch" 会被当成 seg_no。
+# --------------------------------------------------------------------------- #
+@app.post("/assays/corrections/batch", tags=["assays"])
+def correct_assays_batch(
+    payload: BatchCorrectionIn, db: sqlite3.Connection = DB
+) -> dict[str, Any]:
+    """一批更正一次提交：字段/校验规则与单条 PUT /assays/{seg_no} 相同。
+
+    - 按 ``corrections`` 数组顺序逐条校验、更正、写 ``assay_revision`` 留痕；
+      同一样段可在批中出现多次，后一条以前一条更正后的状态做局部合并。
+    - 整批一个事务：任一条无效或写入失败，化验、留痕、供数全部回滚。
+    - 供数只在整批结束后，对各样段“批前或批后覆盖”的米段用最终状态重算一次；
+      只有内容相对批前最新版变化的米才换一版并置为待处理。
+    """
+    return service.correct_assay_batch(db, payload)
+
+
+# 兼容不同命名习惯的等价入口（OpenAPI 文档里只展示主路径）
+@app.api_route(
+    "/assays/batch",
+    methods=["POST", "PUT", "PATCH"],
+    tags=["assays"],
+    include_in_schema=False,
+)
+@app.post("/assays/batch-correct", tags=["assays"], include_in_schema=False)
+@app.post("/assays/batch_correct", tags=["assays"], include_in_schema=False)
+@app.post("/assays/batch-corrections", tags=["assays"], include_in_schema=False)
+@app.post("/assays/batch_corrections", tags=["assays"], include_in_schema=False)
+@app.post("/assays/batch-correction", tags=["assays"], include_in_schema=False)
+@app.post("/assays/batch_correction", tags=["assays"], include_in_schema=False)
+@app.post("/assays/correct-batch", tags=["assays"], include_in_schema=False)
+@app.post("/assays/correction-batch", tags=["assays"], include_in_schema=False)
+@app.post("/assays/correct/batch", tags=["assays"], include_in_schema=False)
+@app.post("/assays/correction/batch", tags=["assays"], include_in_schema=False)
+@app.post("/assays/corrections", tags=["assays"], include_in_schema=False)
+@app.post("/assays/correct", tags=["assays"], include_in_schema=False)
+@app.post("/corrections/batch", tags=["assays"], include_in_schema=False)
+@app.post("/batch-corrections", tags=["assays"], include_in_schema=False)
+def correct_assays_batch_alias(
+    payload: BatchCorrectionIn, db: sqlite3.Connection = DB
+) -> dict[str, Any]:
+    return service.correct_assay_batch(db, payload)
+
+
 @app.get("/assays", tags=["assays"])
 def list_assays(
     status: str = Query(default="all", description="all / active / canceled"),
@@ -113,6 +163,14 @@ def list_assays(
 @app.get("/assays/{seg_no}", tags=["assays"])
 def get_assay(seg_no: str, db: sqlite3.Connection = DB) -> dict[str, Any]:
     return service.get_assay(db, seg_no)
+
+
+@app.get("/assays/{seg_no}/revisions", tags=["assays"])
+def get_assay_revisions(
+    seg_no: str, db: sqlite3.Connection = DB
+) -> dict[str, Any]:
+    """查看单个样段的逐次操作留痕（含批量更正中同一样段的多次 correct）。"""
+    return service.list_revisions(db, seg_no)
 
 
 @app.put("/assays/{seg_no}", tags=["assays"])

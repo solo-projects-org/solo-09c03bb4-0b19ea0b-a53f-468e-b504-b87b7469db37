@@ -246,3 +246,190 @@ Content-Type: application/json
 
 ### X4) 查询：version=2、grade=5.0、adopted[0].seg_no=B
 GET {{baseUrl}}/supply/meters/1
+
+### ============================================================================
+### 七、批量更正剧本：一次提交多条更正，重点看“同批挪段”
+###
+### 下面 B0 会先重置（docker-compose.yml 已开 ALLOW_RESET=1），B1 重新建
+### 4 米档案，因此版号是确定的。主入口：
+###     POST /assays/corrections/batch
+### 等价入口：/assays/batch-correct、/assays/batch-corrections、
+###           /assays/correct-batch、/assays/correct/batch、/assays/corrections，
+###           以及 PUT/PATCH /assays/batch（请求体还接受裸数组或 {"items":[...]}）。
+###
+### 剧本：SHIFT 初始占米1；B4 一批两条把它先挪到米2、再挪到米3 并改品位。
+###   只重算“整批前覆盖的米1”和“整批后覆盖的米3”：
+###     米1 挪空 -> v2 abnormal（撤旧）；米3 -> v1 ok grade=5.5；
+###     批内临时停留的米2 不重算、无版本。
+### ============================================================================
+
+### B0) 重置（批量剧本需要干净的单例库）
+POST {{baseUrl}}/admin/reset
+
+### B1) 建档 4 米
+POST {{baseUrl}}/archive
+Content-Type: application/json
+
+{
+  "hole_code": "ZK-BATCH",
+  "indicator_code": "Au",
+  "total_depth_m": 4
+}
+
+### B2) 样段 SHIFT：[0,100) grade=2.0 -> 米1 v1
+POST {{baseUrl}}/assays
+Content-Type: application/json
+
+{
+  "seg_no": "SHIFT",
+  "start_cm": 0,
+  "end_cm": 100,
+  "grade": 2.0,
+  "kind": "original"
+}
+
+### B3) 对照样段 FIX：[300,400) grade=7.0 -> 米4 v1（本批不应被重算）
+POST {{baseUrl}}/assays
+Content-Type: application/json
+
+{
+  "seg_no": "FIX",
+  "start_cm": 300,
+  "end_cm": 400,
+  "grade": 7.0,
+  "kind": "original"
+}
+
+### ---------------------------------------------------------------------------
+### B4) 【批量更正 · 同批挪段 · 核心】
+###     同一样段 SHIFT 在批中出现两次，按顺序校验/更正/留痕：
+###       第1条：挪到 [100,200)（批内临时落在米2）
+###       第2条：再挪到 [200,300) 且 grade=5.5（最终落在米3）
+###     期望 200：
+###       meter_scope/recomputed_meters = [1, 3]
+###       supply_changes = [
+###         {meter_no:1, version:2, status:"abnormal", action:"withdraw_old_value"},
+###         {meter_no:3, version:1, status:"ok", action:"export_grade"}
+###       ]
+###       results 里两条各带 revision_id 与当时快照。
+### ---------------------------------------------------------------------------
+POST {{baseUrl}}/assays/corrections/batch
+Content-Type: application/json
+
+{
+  "corrections": [
+    {
+      "seg_no": "SHIFT",
+      "start_cm": 100,
+      "end_cm": 200
+    },
+    {
+      "seg_no": "SHIFT",
+      "start_cm": 200,
+      "end_cm": 300,
+      "grade": 5.5
+    }
+  ]
+}
+
+### B5) 批内临时停留的米2：期望 version=0、pending=false、versions 为空
+GET {{baseUrl}}/supply/meters/2
+
+### B5b) 米2 版本历史：期望 latest_version=0、versions=[]
+GET {{baseUrl}}/supply/meters/2/versions
+
+### B6) 米3：期望 version=1、grade=5.5、adopted[0].seg_no=SHIFT、pending=true
+GET {{baseUrl}}/supply/meters/3
+
+### B7) SHIFT 的逐次留痕：op 顺序 add / correct / correct，
+###     两条 correct 快照品位分别为 2.0（只挪段）与 5.5
+GET {{baseUrl}}/assays/SHIFT/revisions
+
+### ---------------------------------------------------------------------------
+### B8) 【临时结果不入供数历史】5.5 -> 9.0 -> 5.5：
+###     两条留痕照写，但最终内容与批前一致 => supply_changes=[]，米3 仍是 v1
+### ---------------------------------------------------------------------------
+POST {{baseUrl}}/assays/corrections/batch
+Content-Type: application/json
+
+{
+  "corrections": [
+    {"seg_no": "SHIFT", "grade": 9.0},
+    {"seg_no": "SHIFT", "grade": 5.5}
+  ]
+}
+
+### B8b) 米3 历史仍只有 v1（没有批内 9.0 的版本）
+GET {{baseUrl}}/supply/meters/3/versions
+
+### ---------------------------------------------------------------------------
+### B9) 【顺序校验 + 整批回滚】第一条把 end_cm 改成 250，
+###     第二条只改 start_cm=260，与第一条的中间状态合并 => 260>=250，
+###     期望 422 invalid_depth_range，detail.index=1；
+###     两条更正全部回滚，SHIFT 仍是 [200,300) / 5.5，也不新增留痕。
+### ---------------------------------------------------------------------------
+POST {{baseUrl}}/assays/corrections/batch
+Content-Type: application/json
+
+{
+  "corrections": [
+    {"seg_no": "SHIFT", "end_cm": 250},
+    {"seg_no": "SHIFT", "start_cm": 260}
+  ]
+}
+
+### B9b) 核对 SHIFT 未被破坏：start_cm=200,end_cm=300,grade=5.5
+GET {{baseUrl}}/assays/SHIFT
+
+### ---------------------------------------------------------------------------
+### B10) 【一条无效，整批原状】第一条合法改 8.8，第二条样段不存在：
+###      期望 404 seg_no_not_found，detail.index=1、seg_no=GHOST；
+###      SHIFT 品位回滚为 5.5，留痕与供数版本都不增加。
+### ---------------------------------------------------------------------------
+POST {{baseUrl}}/assays/corrections/batch
+Content-Type: application/json
+
+{
+  "corrections": [
+    {"seg_no": "SHIFT", "grade": 8.8},
+    {"seg_no": "GHOST", "grade": 1.0}
+  ]
+}
+
+### B10b) 核对品位仍是 5.5
+GET {{baseUrl}}/assays/SHIFT
+
+### B10c) 核对留痕仍只有 add + 4 条 correct（B4 两条、B8 两条），失败批未留痕
+GET {{baseUrl}}/assays/SHIFT/revisions
+
+### ---------------------------------------------------------------------------
+### B11) 等价入口 /assays/batch-correct，请求体用 {"items":[...]}：
+###      FIX 品位 7.0 -> 7.5 => 米4 换 v2
+### ---------------------------------------------------------------------------
+POST {{baseUrl}}/assays/batch-correct
+Content-Type: application/json
+
+{
+  "items": [
+    {"seg_no": "FIX", "grade": 7.5}
+  ]
+}
+
+### B12) /assays/batch 也接受裸数组（这里同值更正，supply_changes 为空）
+POST {{baseUrl}}/assays/batch
+Content-Type: application/json
+
+[
+  {"seg_no": "FIX", "grade": 7.5}
+]
+
+### B13) 最终待处理：米1 v2(abnormal/撤旧)、米3 v1(5.5)、米4 v2(7.5)
+GET {{baseUrl}}/supply/pending
+
+### B14) 确认米3 v1 后，待处理只剩 米1 v2 与 米4 v2
+POST {{baseUrl}}/supply/meters/3/confirm
+Content-Type: application/json
+
+{
+  "version": 1
+}

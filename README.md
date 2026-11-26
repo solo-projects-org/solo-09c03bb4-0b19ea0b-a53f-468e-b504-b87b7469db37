@@ -2,10 +2,12 @@
 
 复测或撤销化验后，告诉地质建模员**哪几米要重导、哪几米要撤下旧品位**。
 FastAPI + SQLite，整米建档，厘米级深度计算，内容变化才换版，旧版确认不能清掉新版。
+多条化验更正可**一个请求批量提交**：同批顺序校验/留痕，整批前后覆盖的米只按最终状态算一次。
 
 - 交互式文档：<http://127.0.0.1:8000/docs>
 - 一键试跑脚本：[`demo/demo.py`](demo/demo.py)（纯标准库，33 项断言）
-- 可逐条点击的请求集：[`api-requests.http`](api-requests.http)
+- 批量“同批挪段”剧本：[`demo/demo_batch.py`](demo/demo_batch.py)（纯标准库，29 项断言）
+- 可逐条点击的请求集：[`api-requests.http`](api-requests.http)（第七节为批量更正）
 
 ---
 
@@ -15,6 +17,9 @@ FastAPI + SQLite，整米建档，厘米级深度计算，内容变化才换版�
 | --- | --- |
 | 单孔、单指标，建档填整米孔深 | 单例档案 `POST /archive`：孔号、指标、`total_depth_m`（正整数米） |
 | 化验按样段号新增 / 更正 / 撤销 | `POST /assays`、`PUT/PATCH /assays/{seg_no}`、`POST /assays/{seg_no}/cancel`（另有 `DELETE`、`POST .../correct` 别名），并有 `assay_revision` 操作留痕 |
+| **多条更正批量提交** | **`POST /assays/corrections/batch`**：字段/规则与单条更正完全相同；同样段可在批中重复，按提交顺序合并校验、逐条更正并各写留痕；整批一个事务，一条无效全部回滚。别名 `/assays/batch-correct`、`/assays/batch`（POST/PUT/PATCH，接受裸数组或 `{"items":[...]}`）等 |
+| **批量只重算受影响米、每米一版** | 重算范围 = 各样段“整批前 ∪ 整批后”覆盖的米，用批末最终状态每米只算一次；批内挪段的中间米不重算，批内临时品位不进供数历史；响应 `supply_changes` 列出本批换版米段与版号 |
+| 留痕可通过接口查看 | `GET /assays/{seg_no}/revisions` 按顺序返回 add/correct/cancel 快照；批量中同样段的多次更正对应多条 `correct` |
 | 厘米整数、[起, 止) 含起不含止 | `start_cm/end_cm` 严格整数校验，`start < end`，且不得超出孔深 |
 | 品位 + 原测/复测 | `grade`（有限数值）、`kind=original/retest`，也接受中文 `"原测"/"复测"` |
 | 同一深度复测优先 | 优先级 `retest=2 > original=1`，按深度切分区间逐段判定 |
@@ -50,7 +55,15 @@ docker compose up --build
 python3 demo/demo.py                      # 默认 http://127.0.0.1:8000
 ```
 
-或在 VS Code / JetBrains 里打开 [`api-requests.http`](api-requests.http) 从上到下逐条发送。
+再试跑批量更正的“同批挪段”剧本（29 项断言：顺序留痕、只算前后覆盖米、
+临时结果不入历史、失败整批回滚）：
+
+```bash
+python3 demo/demo_batch.py
+```
+
+或在 VS Code / JetBrains 里打开 [`api-requests.http`](api-requests.http) 从上到下逐条发送；
+**第七节 B0–B14** 是自带重置/建档的批量更正专题。
 
 停止并清空演示数据卷：
 
@@ -120,7 +133,9 @@ curl -s $B/supply/pending | python3 -m json.tool
 | `POST /assays` | 新增化验（样段号唯一，重复 409） |
 | `GET /assays?status=all\|active\|canceled` | 化验列表 |
 | `GET /assays/{seg_no}` | 化验详情 |
+| `GET /assays/{seg_no}/revisions` | 该样段的逐次操作留痕（快照 + 时间） |
 | `PUT /assays/{seg_no}`（也支持 `PATCH`、`POST .../correct`） | 更正，可只传变动字段 |
+| **`POST /assays/corrections/batch`** | **批量更正**，body `{"corrections":[{seg_no, ...更正字段}, ...]}`；等价路径 `POST /assays/batch-correct` / `/assays/batch-corrections` / `/assays/correct-batch` / `/assays/correct/batch` / `/assays/corrections`，以及 `POST/PUT/PATCH /assays/batch`（可发裸数组或 `{"items":[...]}`） |
 | `POST /assays/{seg_no}/cancel`（也支持 `DELETE`） | 撤销（软撤销，幂等） |
 | `GET /supply/pending`（别名 `GET /supply`） | **待处理米段的最新内容 + 版号** |
 | `GET /supply/meters` | 全部米段最新内容/版号/待处理状态 |
@@ -187,6 +202,25 @@ curl -s $B/supply/pending | python3 -m json.tool
 6. **事务边界**：一次化验请求内完成「写 assay + 写 revision + 全孔重算 +
    写 supply_version + 更新 meter_state」，显式 `BEGIN IMMEDIATE`，
    出错 `ROLLBACK`。SQLite 单文件落在 `/data` 卷，重启不丢。
+7. **批量更正的顺序与范围**（`POST /assays/corrections/batch`）：
+   - 请求体 `{"corrections":[{"seg_no":"S1","grade":3.0, ...}, ...]}`，
+     每条的字段、局部合并规则与 404/409/422 校验和单条 `PUT` 完全一致；
+   - 数组顺序即提交顺序：同一样段出现多次时，后一条看到的是前一条更正后的
+     行（例如第一条把 `end_cm` 改小，第二条只给 `start_cm`，二者按中间状态
+     合并校验），每一条都写一行 `op='correct'` 留痕；
+   - **供数只重算一次**：范围是每个被改样段“整批开始前覆盖的米”与
+     “整批全部条目执行完后覆盖的米”的并集（响应里的 `meter_scope`），
+     每米用批末最终状态只计算一次。样段在批内临时挪经的中间米若既不在批前
+     也不在批后覆盖范围内，则完全不重算；
+   - 因此同米在批内被改多次也至多追加一个新版本，批内出现过的临时品位/区间
+     不会写进 `supply_version`；批末内容若与批前最新版一致则不换版
+     （例如品位 `5 -> 9 -> 5`）；
+   - **整批原子**：所有条目、留痕、重算换版与待处理状态在同一个
+     `BEGIN IMMEDIATE` 事务里，任一条目无效（响应 `detail.index` 给出问题
+     条目下标，从 0 起）或任何写入失败，全部 `ROLLBACK`；
+   - 成功响应的 `supply_changes` / `changed_meters` 列出本批实际换版的
+     `meter_no + version`（无变化时为 `[]`），`results` 给出每条更正后的
+     快照与 `revision_id`。
 
 ---
 
@@ -195,30 +229,51 @@ curl -s $B/supply/pending | python3 -m json.tool
 执行环境：Linux + Python 3.11.2（沙箱内通过 get-pip + venv 安装
 fastapi 0.165.0 / uvicorn 0.54.0 / pytest 9.2.0 / httpx 0.28.1）。
 
-- `pytest -q`：**21 passed**。覆盖跨米加权、同样段多段计入区间、
+- `pytest -q`：**34 passed**。在原 21 项（跨米加权、同样段多段计入区间、
   复测优先、双复测冲突、原测重叠冲突、缺测合并、同品位换采用样段必换版、
   完整复测/撤销/旧版确认流程、更正换版、低优先级不换版、中文 kind、
   输入校验、越界米段、**注入供数写失败后化验与版本整体回滚**、重置开关、
-  PATCH/query 版号别名。
+  PATCH/query 版号别名）之上，新增
+  [`tests/test_batch_corrections.py`](tests/test_batch_corrections.py)
+  **13 项**，覆盖：
+  批量两条更正、同样段重复时的顺序合并与逐次留痕、留痕查询接口、
+  未建档/越界沿用单条规则、
+  **同批挪段只重算批前∪批后覆盖米且中间米无版本**、批内临时值不进历史
+  （`5→9→5` 不换版 / `1→9→2` 只一版）、
+  不存在样段/已撤销/链式非法区间/请求体 422 的**整批回滚**、注入
+  `recompute_meters` 写失败回滚、批量新版与待处理确认衔接、重算范围不波及其它米、
+  各别名路径与裸数组/`items` 体形。
 - `python3 demo/demo.py` 对真实 uvicorn 进程（临时 SQLite）：
   **33 项断言全部通过**，完整输出见 [`demo/DEMO_OUTPUT.txt`](demo/DEMO_OUTPUT.txt)。
+- `python3 demo/demo_batch.py` 对真实 uvicorn 进程（临时 SQLite，端口 8123
+  实测）：**29 项断言全部通过**，输出存档见
+  [`demo/DEMO_BATCH_OUTPUT.txt`](demo/DEMO_BATCH_OUTPUT.txt)。
+  其中实测响应：SHIFT 一批内 `[0,100)→[100,200)→[200,300)+grade5.5` 后
+  `meter_scope=[1,3]`、`supply_changes={1:v2 abnormal, 3:v1 ok}`，
+  米2 `version=0` 且版本历史为空；对含不存在样段的批次返回
+  `404` 与 `detail.index=1`，库内品位/留痕条数/版本历史均不变。
 - **重启持久化实测**：写入后杀掉 uvicorn、用同一 DB 文件重启，
   `GET /supply/pending` 仍返回 `[(1,v4,abnormal),(2,v3,ok),(3,v3,abnormal)]`，
   此时用 v1 确认米1 仍返回 `409 stale_version`。
 - `docker-compose.yml` 已用 PyYAML 解析核对，Dockerfile 基于
-  `python:3.12-slim` 并固定了与自测相同的依赖版本。
+  `python:3.12-slim` 并固定了与自测相同的依赖版本；`api-requests.http`
+  中全部 27 个 JSON 请求体均通过 JSON 解析校验。
 
 ### 未完成项 / 已知边界（如实说明）
 
-1. **本沙箱没有 docker / compose / podman 守护进程**，因此
-   `docker compose up --build` 没能在交付环境真实跑过；只做了 YAML 解析与
-   Dockerfile/依赖核对。镜像构建与 compose 启动需在有 Docker 的机器上最终确认，
-   应用本身已用等价的本地 uvicorn 方式实测。
+1. **本沙箱没有 docker / compose / podman 守护进程**（也没有可用的
+   `docker` 可执行文件），因此 `docker compose up --build` 没能在交付环境
+   真实跑过；只做了 YAML 解析、Dockerfile/依赖核对，并用等价的本地
+   uvicorn（venv 实装 fastapi 0.165.0 / uvicorn 0.54.0）完成了全部
+   pytest 与两个 demo 剧本的真实验证。镜像构建与 compose 启动仍建议在有
+   Docker 的机器上最终确认一次。
 2. 按题意做**单孔、单指标单例**，没有多孔/多指标的路径与隔离；若以后扩展，
    所有表与唯一约束需要加 `hole_id/indicator` 维度。
 3. 无鉴权、无分页（样段/版本量按单钻孔场景设计）、CORS 全开；
    `ALLOW_RESET=1` 仅建议试用环境。
 4. 品位规范化输出保留 6 位小数（内部计算不先舍入，仅在成稿内容上 round），
    以保证哈希稳定；如业务要求其他精度可在 `domain.round_grade` 调整。
-5. 没有做“批量导入化验”接口；批量场景可在一个事务里循环同一 service 逻辑，
-   当前每个请求独立事务。
+5. 已支持**批量更正**（本批需求）；仍没有“批量新增/导入化验”和“批量撤销”
+   接口——需要时可沿用 `correct_assay_batch` 的单事务循环模式扩展。
+6. 批量接口为兼容不同调用习惯保留了多个路径/请求体别名；若对外正式定约，
+   建议只保留 `POST /assays/corrections/batch` 并收敛别名。

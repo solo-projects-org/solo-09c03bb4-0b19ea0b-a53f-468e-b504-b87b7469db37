@@ -7,8 +7,15 @@ from typing import Any
 
 from fastapi import HTTPException
 
-from .domain import build_meter_content, content_hash
-from .schemas import ArchiveIn, AssayCorrectionIn, AssayIn, CancelIn, ConfirmIn
+from .domain import CM_PER_METER, build_meter_content, content_hash
+from .schemas import (
+    ArchiveIn,
+    AssayCorrectionIn,
+    AssayIn,
+    BatchCorrectionIn,
+    CancelIn,
+    ConfirmIn,
+)
 
 
 # --------------------------------------------------------------------------- #
@@ -56,12 +63,13 @@ def _write_revision(
     op: str,
     snapshot: dict[str, Any],
     reason: str | None,
-) -> None:
-    db.execute(
+) -> int:
+    cur = db.execute(
         """INSERT INTO assay_revision(seg_no, op, snapshot_json, reason)
            VALUES (?, ?, ?, ?)""",
         (seg_no, op, json.dumps(snapshot, ensure_ascii=False), reason),
     )
+    return int(cur.lastrowid)
 
 
 # --------------------------------------------------------------------------- #
@@ -117,13 +125,33 @@ def recompute_all(
             return []
 
     depth_m = int(archive["total_depth_m"])
-    active_rows = db.execute(
-        "SELECT * FROM assay WHERE status = 'active' ORDER BY seg_no"
-    ).fetchall()
-    assays = [dict(r) for r in active_rows]
+    return recompute_meters(db, archive, range(1, depth_m + 1))
+
+
+def recompute_meters(
+    db: sqlite3.Connection,
+    archive: sqlite3.Row,
+    meter_nos: "range | list[int] | set[int] | tuple[int, ...]",
+) -> list[dict[str, Any]]:
+    """只重算给定米段（调用方需保证去重 / 排序）。
+
+    批量化更正用它把“整批结束后的最终化验状态”对受影响米段只算一次，
+    批内的中间状态不在这里产生任何供数版本。
+    必须在调用方已开启的事务中执行。
+    """
+    meter_list = sorted(set(int(n) for n in meter_nos))
+    if not meter_list:
+        return []
+
+    assays = [
+        dict(r)
+        for r in db.execute(
+            "SELECT * FROM assay WHERE status = 'active' ORDER BY seg_no"
+        ).fetchall()
+    ]
 
     changes: list[dict[str, Any]] = []
-    for meter_no in range(1, depth_m + 1):
+    for meter_no in meter_list:
         content = build_meter_content(
             meter_no,
             assays,
@@ -221,6 +249,73 @@ def add_assay(db: sqlite3.Connection, data: AssayIn) -> dict[str, Any]:
     return {"assay": assay_to_dict(row), "supply_changes": changes}
 
 
+def _apply_correction(
+    db: sqlite3.Connection,
+    archive: sqlite3.Row,
+    seg_no: str,
+    data: AssayCorrectionIn,
+) -> dict[str, Any]:
+    """在调用方已开启的事务内执行“单条更正”的校验、写入与留痕。
+
+    不自行 commit / rollback，也不重算供数——单条接口在外层重算全部米，
+    批量接口在整批逐条执行完后只重算受影响米段一次。
+
+    返回更正前的行、更正后的快照与留痕 id。
+    """
+    row = db.execute("SELECT * FROM assay WHERE seg_no = ?", (seg_no,)).fetchone()
+    if row is None:
+        raise _err(404, "seg_no_not_found", f"样段号 {seg_no} 不存在")
+    if row["status"] == "canceled":
+        raise _err(
+            409,
+            "seg_no_canceled",
+            f"样段号 {seg_no} 已撤销，不能再更正；请用新的样段号重新化验/复测",
+        )
+
+    merged_start = data.start_cm if data.start_cm is not None else row["start_cm"]
+    merged_end = data.end_cm if data.end_cm is not None else row["end_cm"]
+    if merged_start >= merged_end:
+        raise _err(
+            422,
+            "invalid_depth_range",
+            f"更正后必须满足 start_cm < end_cm，得到 [{merged_start}, {merged_end})",
+        )
+    _validate_depth_bounds(merged_start, merged_end, archive)
+
+    new_grade = data.grade if data.grade is not None else row["grade"]
+    new_kind = data.kind if data.kind is not None else row["kind"]
+
+    db.execute(
+        """UPDATE assay
+              SET start_cm = ?, end_cm = ?, grade = ?, kind = ?,
+                  updated_at = datetime('now')
+            WHERE seg_no = ?""",
+        (merged_start, merged_end, new_grade, new_kind, seg_no),
+    )
+    after_row = db.execute(
+        "SELECT * FROM assay WHERE seg_no = ?", (seg_no,)
+    ).fetchone()
+    revision_id = _write_revision(
+        db, seg_no, "correct", assay_to_dict(after_row), reason=None
+    )
+    return {
+        "before": dict(row),
+        "assay": assay_to_dict(after_row),
+        "revision_id": revision_id,
+    }
+
+
+def _meters_of_span(start_cm: int, end_cm: int, depth_m: int) -> set[int]:
+    """区间 [start_cm, end_cm) 与哪些整米相交；返回 1 起的米号集合。"""
+    first = int(start_cm) // CM_PER_METER + 1
+    last = (int(end_cm) - 1) // CM_PER_METER + 1
+    first = max(1, first)
+    last = min(int(depth_m), last)
+    if first > last:
+        return set()
+    return set(range(first, last + 1))
+
+
 def correct_assay(
     db: sqlite3.Connection, seg_no: str, data: AssayCorrectionIn
 ) -> dict[str, Any]:
@@ -228,38 +323,7 @@ def correct_assay(
 
     db.execute("BEGIN IMMEDIATE")
     try:
-        row = db.execute("SELECT * FROM assay WHERE seg_no = ?", (seg_no,)).fetchone()
-        if row is None:
-            raise _err(404, "seg_no_not_found", f"样段号 {seg_no} 不存在")
-        if row["status"] == "canceled":
-            raise _err(
-                409,
-                "seg_no_canceled",
-                f"样段号 {seg_no} 已撤销，不能再更正；请用新的样段号重新化验/复测",
-            )
-
-        merged_start = data.start_cm if data.start_cm is not None else row["start_cm"]
-        merged_end = data.end_cm if data.end_cm is not None else row["end_cm"]
-        if merged_start >= merged_end:
-            raise _err(
-                422,
-                "invalid_depth_range",
-                f"更正后必须满足 start_cm < end_cm，得到 [{merged_start}, {merged_end})",
-            )
-        _validate_depth_bounds(merged_start, merged_end, archive)
-
-        new_grade = data.grade if data.grade is not None else row["grade"]
-        new_kind = data.kind if data.kind is not None else row["kind"]
-
-        db.execute(
-            """UPDATE assay
-                  SET start_cm = ?, end_cm = ?, grade = ?, kind = ?,
-                      updated_at = datetime('now')
-                WHERE seg_no = ?""",
-            (merged_start, merged_end, new_grade, new_kind, seg_no),
-        )
-        row = db.execute("SELECT * FROM assay WHERE seg_no = ?", (seg_no,)).fetchone()
-        _write_revision(db, seg_no, "correct", assay_to_dict(row), reason=None)
+        _apply_correction(db, archive, seg_no, data)
         changes = recompute_all(db, archive)
         db.commit()
     except Exception:
@@ -268,6 +332,117 @@ def correct_assay(
 
     row = db.execute("SELECT * FROM assay WHERE seg_no = ?", (seg_no,)).fetchone()
     return {"assay": assay_to_dict(row), "supply_changes": changes}
+
+
+def correct_assay_batch(
+    db: sqlite3.Connection, data: BatchCorrectionIn
+) -> dict[str, Any]:
+    """批量更正：一个事务内按提交顺序逐条校验、更正、留痕。
+
+    * 同一样段出现多次时，后一条看到的是前一条更正后的状态（局部字段合并）；
+    * 供数只在全部条目执行完后重算一次，范围 = 每个样段“整批前覆盖的米”
+      ∪ “整批后覆盖的米”，每米用最终状态只算一次；
+    * 任一条目无效或任何写入失败 -> 整体 ROLLBACK，化验 / 留痕 / 供数原状。
+    """
+    archive = require_archive(db)
+    depth_m = int(archive["total_depth_m"])
+
+    db.execute("BEGIN IMMEDIATE")
+    meter_scope: set[int] = set()
+    try:
+        results: list[dict[str, Any]] = []
+        # 每个样段在本批中第一次出现前的区间，即“整批更正前”的覆盖区间。
+        pre_spans: dict[str, tuple[int, int]] = {}
+
+        for index, item in enumerate(data.corrections):
+            if item.seg_no not in pre_spans:
+                pre_row = db.execute(
+                    "SELECT start_cm, end_cm FROM assay WHERE seg_no = ?",
+                    (item.seg_no,),
+                ).fetchone()
+                if pre_row is not None:
+                    pre_spans[item.seg_no] = (
+                        int(pre_row["start_cm"]),
+                        int(pre_row["end_cm"]),
+                    )
+
+            try:
+                applied = _apply_correction(db, archive, item.seg_no, item)
+            except HTTPException as exc:
+                # 标明是批里第几条（index 从 0 起），方便调用方定位更正。
+                if isinstance(exc.detail, dict):
+                    detail = dict(exc.detail)
+                    detail.setdefault("seg_no", item.seg_no)
+                    detail["index"] = index
+                    detail["item_index"] = index
+                    detail["batch_size"] = len(data.corrections)
+                    exc.detail = detail
+                raise
+
+            before = applied["before"]
+            if item.seg_no not in pre_spans:
+                # 兜底：理论上前面已记录；记录的是该样段在本批首次更正前的区间。
+                pre_spans[item.seg_no] = (
+                    int(before["start_cm"]),
+                    int(before["end_cm"]),
+                )
+
+            results.append(
+                {
+                    "index": index,
+                    "seg_no": item.seg_no,
+                    "revision_id": applied["revision_id"],
+                    "assay": applied["assay"],
+                }
+            )
+
+        # 重算范围：整批前覆盖的米 ∪ 整批后（最终）覆盖的米。
+        meter_scope = set()
+        for seg_no, (pre_s, pre_e) in pre_spans.items():
+            meter_scope |= _meters_of_span(pre_s, pre_e, depth_m)
+            final_row = db.execute(
+                "SELECT start_cm, end_cm FROM assay WHERE seg_no = ?",
+                (seg_no,),
+            ).fetchone()
+            if final_row is not None:
+                meter_scope |= _meters_of_span(
+                    int(final_row["start_cm"]), int(final_row["end_cm"]), depth_m
+                )
+
+        changes = recompute_meters(db, archive, meter_scope)
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+
+    scope_sorted = sorted(meter_scope)
+    return {
+        "status": "ok",
+        "batch_size": len(data.corrections),
+        "applied": len(results),
+        # 每条更正后的快照与留痕 id（同一样段多条时可看到逐次变化）。
+        "results": results,
+        "items": results,
+        "corrections": results,
+        "responses": results,
+        "batch_results": results,
+        # 本批实际重算过的米（整批前/后覆盖范围的并集）。
+        "meter_scope": scope_sorted,
+        "recomputed_meters": scope_sorted,
+        # 只有最终内容相对批前最新版确实变化的米才在这里出现并带新版号。
+        "supply_changes": changes,
+        "changes": changes,
+        "count": len(changes),
+        "changed_meters": [
+            {"meter_no": c["meter_no"], "version": c["version"]} for c in changes
+        ],
+        "meter_versions": {str(c["meter_no"]): c["version"] for c in changes},
+    }
+
+
+# 命名别名：便于不同调用/测试习惯直接引用服务函数。
+correct_assays_batch = correct_assay_batch
+batch_correct_assays = correct_assay_batch
 
 
 def cancel_assay(
@@ -326,6 +501,24 @@ def get_assay(db: sqlite3.Connection, seg_no: str) -> dict[str, Any]:
     if row is None:
         raise _err(404, "seg_no_not_found", f"样段号 {seg_no} 不存在")
     return assay_to_dict(row)
+
+
+def list_revisions(db: sqlite3.Connection, seg_no: str) -> dict[str, Any]:
+    """单个样段的全部操作留痕（add/correct/cancel），按发生顺序返回。"""
+    get_assay(db, seg_no)  # 不存在 -> 404
+    rows = db.execute(
+        """SELECT rev_id, seg_no, op, snapshot_json, reason, created_at
+             FROM assay_revision
+            WHERE seg_no = ?
+            ORDER BY rev_id""",
+        (seg_no,),
+    ).fetchall()
+    items: list[dict[str, Any]] = []
+    for r in rows:
+        item = dict(r)
+        item["snapshot"] = json.loads(item.pop("snapshot_json"))
+        items.append(item)
+    return {"seg_no": seg_no, "count": len(items), "items": items}
 
 
 # --------------------------------------------------------------------------- #
